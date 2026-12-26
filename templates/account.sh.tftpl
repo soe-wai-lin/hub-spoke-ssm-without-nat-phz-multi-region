@@ -1,0 +1,57 @@
+#!/bin/bash
+set -euxo pipefail
+
+# Create system users
+useradd --system --user-group --shell /sbin/nologin account-admin
+
+# Create directories
+mkdir -p /opt/account
+mkdir -p /etc/account
+mkdir -p /var/lib/account
+
+# Set permissions
+sudo chown -R account-admin:account-admin /opt/account
+sudo chown -R account-admin:account-admin /var/lib/account
+sudo chown -R root:account-admin /etc/account
+sudo chmod 750 /etc/account
+
+# Install dependencies
+sudo dnf install -y unzip
+
+curl -fL -o fake_service_linux_amd64.zip https://github.com/nicholasjackson/fake-service/releases/download/v0.26.2/fake_service_linux_amd64.zip
+
+unzip -o fake_service_linux_amd64.zip
+
+sudo mv fake-service /opt/account/account-service
+
+sudo chown account-admin:account-admin /opt/account/account-service
+sudo chmod 755 /opt/account/account-service
+
+# Create systemd service
+cat > /etc/systemd/system/account-service.service <<'SERVICE_UNIT'
+[Unit]
+Description=Account Service
+After=network.target
+
+[Service]
+Type=simple
+User=account-admin
+Group=account-admin
+WorkingDirectory=/opt/account
+Environment="LISTEN_ADDR=0.0.0.0:9000"
+Environment="MESSAGE=Welcome to account-service"
+Environment="NAME=account-profile"
+ExecStart=/opt/account/account-service
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+SERVICE_UNIT
+
+# Enable and start service
+sudo systemctl daemon-reload
+sudo systemctl enable --now account-service.service
+
+# Check service status
+sudo systemctl status account-service.service --no-pager

@@ -1,0 +1,57 @@
+#!/bin/bash
+set -euxo pipefail
+
+# Create system users
+useradd --system --user-group --shell /sbin/nologin customer-admin
+
+# Create directories
+mkdir -p /opt/customer
+mkdir -p /etc/customer
+mkdir -p /var/lib/customer
+
+# Set permissions
+sudo chown -R customer-admin:customer-admin /opt/customer
+sudo chown -R customer-admin:customer-admin /var/lib/customer
+sudo chown -R root:customer-admin /etc/customer
+sudo chmod 750 /etc/customer
+
+# Install dependencies
+sudo dnf install -y unzip
+
+curl -fL -o fake_service_linux_amd64.zip https://github.com/nicholasjackson/fake-service/releases/download/v0.26.2/fake_service_linux_amd64.zip
+
+unzip -o fake_service_linux_amd64.zip
+
+sudo mv fake-service /opt/customer/customer-service
+
+sudo chown customer-admin:customer-admin /opt/customer/customer-service
+sudo chmod 755 /opt/customer/customer-service
+
+# Create systemd service
+cat > /etc/systemd/system/customer-service.service <<'SERVICE_UNIT'
+[Unit]
+Description=Customer Service
+After=network.target
+
+[Service]
+Type=simple
+User=customer-admin
+Group=customer-admin
+WorkingDirectory=/opt/customer
+Environment="LISTEN_ADDR=0.0.0.0:9000"
+Environment="MESSAGE=Welcome to Customer-Profile-Service"
+Environment="NAME=customer-profile"
+ExecStart=/opt/customer/customer-service
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+SERVICE_UNIT
+
+# Enable and start service
+sudo systemctl daemon-reload
+sudo systemctl enable --now customer-service.service
+
+# Check service status
+sudo systemctl status customer-service.service --no-pager
