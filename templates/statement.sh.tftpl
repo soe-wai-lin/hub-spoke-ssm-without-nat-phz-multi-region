@@ -1,0 +1,311 @@
+
+#!/bin/bash
+set -Eeuo pipefail
+
+# ============================================================
+# Statement Service - EC2 User Data
+# ============================================================
+
+BUCKET="s3-endpoint-test-851725184910-ap-southeast-1-an"
+REGION="ap-southeast-1"
+OBJECT_KEY="fake_service_linux_amd64.zip"
+
+# Injected dynamically by Terraform templatefile()
+ENDPOINT_DNS="${s3_endpoint_dns}"
+
+ZIP_FILE="/tmp/fake_service_linux_amd64.zip"
+EXTRACT_DIR="/tmp/statement-extract"
+CURL_CONFIG="/run/statement-s3-curl.conf"
+LOG_FILE="/var/log/statement-install.log"
+
+# Log to file and EC2 console
+exec > >(tee -a "$LOG_FILE" /dev/console) 2>&1
+
+echo "=================================================="
+echo "Starting Statement Service installation"
+echo "Date: $(date)"
+echo "=================================================="
+
+on_error() {
+    local exit_code=$?
+    echo "ERROR: Installation failed at line $1 (exit code: $exit_code)"
+    exit "$exit_code"
+}
+
+trap 'on_error $LINENO' ERR
+
+# ============================================================
+# 1. Validate environment
+# ============================================================
+
+if [ "$EUID" -ne 0 ]; then
+    echo "ERROR: This script must run as root."
+    exit 1
+fi
+
+if [ -z "$ENDPOINT_DNS" ]; then
+    echo "ERROR: S3 endpoint DNS is empty."
+    exit 1
+fi
+
+for cmd in curl python3 systemctl useradd install tee; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        echo "ERROR: Required command not found: $cmd"
+        exit 1
+    fi
+done
+
+# ============================================================
+# 2. Create application user
+# ============================================================
+
+if ! id statement-admin >/dev/null 2>&1; then
+    useradd --system --user-group --shell /sbin/nologin statement-admin
+fi
+
+# ============================================================
+# 3. Create directories and configure permissions
+# ============================================================
+
+install -d -o statement-admin -g statement-admin -m 755 /opt/statement
+install -d -o root -g statement-admin -m 750 /etc/statement
+install -d -o statement-admin -g statement-admin -m 750 /var/lib/statement
+
+# Explicit ownership and permission enforcement
+chown -R statement-admin:statement-admin /opt/statement
+chown -R statement-admin:statement-admin /var/lib/statement
+chown root:statement-admin /etc/statement
+
+chmod 755 /opt/statement
+chmod 750 /var/lib/statement
+chmod 750 /etc/statement
+
+echo "Filesystem permissions configured."
+
+# ============================================================
+# 4. Retrieve EC2 IAM role credentials using IMDSv2
+# ============================================================
+
+echo "Retrieving EC2 IAM role credentials..."
+
+IMDS_TOKEN=$(curl -fsS --retry 3 \
+    -X PUT \
+    "http://169.254.169.254/latest/api/token" \
+    -H "X-aws-ec2-metadata-token-ttl-seconds: 21600")
+
+ROLE=$(curl -fsS \
+    -H "X-aws-ec2-metadata-token: $IMDS_TOKEN" \
+    "http://169.254.169.254/latest/meta-data/iam/security-credentials/")
+
+if [ -z "$ROLE" ]; then
+    echo "ERROR: No IAM role attached to EC2."
+    exit 1
+fi
+
+CREDS_JSON=$(curl -fsS \
+    -H "X-aws-ec2-metadata-token: $IMDS_TOKEN" \
+    "http://169.254.169.254/latest/meta-data/iam/security-credentials/$ROLE")
+
+unset IMDS_TOKEN ROLE
+
+AWS_ACCESS_KEY_ID=$(printf '%s' "$CREDS_JSON" | python3 -c \
+    'import sys,json; print(json.load(sys.stdin)["AccessKeyId"])')
+
+AWS_SECRET_ACCESS_KEY=$(printf '%s' "$CREDS_JSON" | python3 -c \
+    'import sys,json; print(json.load(sys.stdin)["SecretAccessKey"])')
+
+AWS_SESSION_TOKEN=$(printf '%s' "$CREDS_JSON" | python3 -c \
+    'import sys,json; print(json.load(sys.stdin)["Token"])')
+
+unset CREDS_JSON
+
+export AWS_ACCESS_KEY_ID AWS_SECRET_ACCESS_KEY AWS_SESSION_TOKEN
+
+echo "EC2 IAM credentials retrieved successfully."
+
+# ============================================================
+# 5. Create secure temporary curl authentication configuration
+# ============================================================
+
+umask 077
+export CURL_CONFIG
+
+python3 - <<'PY'
+import json
+import os
+
+with open(os.environ["CURL_CONFIG"], "w") as f:
+    f.write("user = " + json.dumps(
+        os.environ["AWS_ACCESS_KEY_ID"] + ":" +
+        os.environ["AWS_SECRET_ACCESS_KEY"]
+    ) + "\n")
+
+    f.write("header = " + json.dumps(
+        "x-amz-security-token: " + os.environ["AWS_SESSION_TOKEN"]
+    ) + "\n")
+PY
+
+chmod 600 "$CURL_CONFIG"
+chown root:root "$CURL_CONFIG"
+
+cleanup() {
+    rm -f "$CURL_CONFIG"
+    rm -f "$ZIP_FILE"
+    rm -rf "$EXTRACT_DIR"
+
+    unset AWS_ACCESS_KEY_ID
+    unset AWS_SECRET_ACCESS_KEY
+    unset AWS_SESSION_TOKEN
+}
+
+trap cleanup EXIT
+
+# ============================================================
+# 6. Download application from Singapore S3 Interface Endpoint
+# ============================================================
+
+echo "Checking S3 access..."
+echo "Bucket: $BUCKET"
+echo "Region: $REGION"
+echo "Endpoint: $ENDPOINT_DNS"
+
+curl -fsS \
+    --connect-timeout 15 \
+    --config "$CURL_CONFIG" \
+    --aws-sigv4 "aws:amz:$REGION:s3" \
+    --connect-to "$BUCKET.s3.$REGION.amazonaws.com:443:$BUCKET.$ENDPOINT_DNS.:443" \
+    -o /dev/null \
+    "https://$BUCKET.s3.$REGION.amazonaws.com/$OBJECT_KEY"
+
+echo "S3 access check successful."
+
+echo "Downloading application..."
+
+curl -fL \
+    --retry 3 \
+    --retry-delay 5 \
+    --connect-timeout 15 \
+    --max-time 600 \
+    --config "$CURL_CONFIG" \
+    --aws-sigv4 "aws:amz:$REGION:s3" \
+    --connect-to "$BUCKET.s3.$REGION.amazonaws.com:443:$BUCKET.$ENDPOINT_DNS.:443" \
+    -o "$ZIP_FILE" \
+    "https://$BUCKET.s3.$REGION.amazonaws.com/$OBJECT_KEY"
+
+if [ ! -s "$ZIP_FILE" ]; then
+    echo "ERROR: Downloaded ZIP file is missing or empty."
+    exit 1
+fi
+
+echo "S3 download successful."
+ls -lh "$ZIP_FILE"
+
+# ============================================================
+# 7. Extract and validate application binary
+# ============================================================
+
+echo "Extracting application..."
+
+rm -rf "$EXTRACT_DIR"
+mkdir -p "$EXTRACT_DIR"
+
+python3 - "$ZIP_FILE" "$EXTRACT_DIR" <<'PY'
+import sys
+import zipfile
+
+archive = sys.argv[1]
+destination = sys.argv[2]
+
+with zipfile.ZipFile(archive, "r") as z:
+    bad_file = z.testzip()
+
+    if bad_file:
+        raise RuntimeError("Corrupted ZIP member: " + bad_file)
+
+    z.extractall(destination)
+PY
+
+BINARY=$(find "$EXTRACT_DIR" -type f -name fake-service -print -quit)
+
+if [ -z "$BINARY" ]; then
+    echo "ERROR: fake-service binary not found."
+    exit 1
+fi
+
+# Install binary with restricted service-user ownership
+install \
+    -o statement-admin \
+    -g statement-admin \
+    -m 755 \
+    "$BINARY" \
+    /opt/statement/statement-service
+
+chown statement-admin:statement-admin /opt/statement/statement-service
+chmod 755 /opt/statement/statement-service
+
+echo "Application binary installed."
+
+# ============================================================
+# 8. Create systemd service
+# ============================================================
+
+cat > /etc/systemd/system/statement-service.service <<'SERVICE_UNIT'
+[Unit]
+Description=Statement Service
+Wants=network-online.target
+After=network-online.target
+
+[Service]
+Type=simple
+User=statement-admin
+Group=statement-admin
+WorkingDirectory=/opt/statement
+Environment="LISTEN_ADDR=0.0.0.0:9000"
+Environment="MESSAGE=Welcome to Statement-Service"
+Environment="NAME=statement-service"
+ExecStart=/opt/statement/statement-service
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+SERVICE_UNIT
+
+chown root:root /etc/systemd/system/statement-service.service
+chmod 644 /etc/systemd/system/statement-service.service
+
+# ============================================================
+# 9. Enable and start service
+# ============================================================
+
+systemctl daemon-reload
+systemctl enable statement-service.service
+systemctl restart statement-service.service
+
+sleep 3
+
+if ! systemctl is-active --quiet statement-service.service; then
+    echo "ERROR: Statement Service failed to start."
+
+    systemctl status statement-service.service --no-pager || true
+    journalctl -u statement-service.service -n 50 --no-pager || true
+
+    exit 1
+fi
+
+# ============================================================
+# 10. Final verification
+# ============================================================
+
+echo "Checking application permissions..."
+
+ls -ld /opt/statement
+ls -l /opt/statement/statement-service
+ls -ld /var/lib/statement
+ls -ld /etc/statement
+
+echo "=================================================="
+echo "Statement Service installation completed."
+echo "=================================================="
+
+systemctl status statement-service.service --no-pager

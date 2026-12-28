@@ -17,7 +17,18 @@ provider "aws" {
 }
 
 provider "aws" {
-  alias   = "phz"
+  alias   = "dev01"
   profile = "dev01"
 }
 
+provider "aws" {
+  region  = var.tk_hub_region
+  alias   = "tk_hub"
+  profile = "dev01"
+}
+
+provider "aws" {
+  region  = var.statement_region
+  alias   = "tokyo"
+  profile = "dev01"
+}

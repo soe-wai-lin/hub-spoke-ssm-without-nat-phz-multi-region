@@ -59,6 +59,9 @@ module "customer_vpc" {
 # Create a security group for the customer VPC
 #---------------------------------------------------------------------
 module "customer_ssm_sg" {
+  # depends_on = [
+  #   module.account_sg_account_lb
+  # ]
   source  = "terraform-aws-modules/security-group/aws"
   version = "6.0.0"
   name    = "${var.customer_vpc_name}_ssm_sg"

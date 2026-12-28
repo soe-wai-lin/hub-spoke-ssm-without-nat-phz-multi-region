@@ -1,5 +1,5 @@
 resource "aws_route53_record" "cloudfront_a" {
-  provider = aws.singapore
+  provider = aws.dev01
 
 
   zone_id = var.hosted_zone_id
@@ -14,7 +14,7 @@ resource "aws_route53_record" "cloudfront_a" {
 }
 
 resource "aws_route53_record" "account_internal_lb" {
-  provider = aws.singapore
+  provider = aws.dev01
 
 
   zone_id = var.hosted_zone_id
@@ -28,3 +28,15 @@ resource "aws_route53_record" "account_internal_lb" {
   }
 }
 
+resource "aws_route53_record" "statement_internal_lb" {
+  provider = aws.dev01
+  zone_id  = var.hosted_zone_id
+  name     = var.statement_domain_name
+  type     = "A"
+
+  alias {
+    name                   = aws_lb.statement.dns_name
+    zone_id                = aws_lb.statement.zone_id
+    evaluate_target_health = false
+  }
+}

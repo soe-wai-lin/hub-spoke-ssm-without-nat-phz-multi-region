@@ -85,10 +85,12 @@ module "account_ssm_sg" {
   }
 
   egress_rules = {
-    # all = {
-    #   ip_protocol = "-1"
-    #   cidr_ipv4   = "0.0.0.0/0"
-    # }
+    account_ec2_2_statement_lb = {
+      ip_protocol    = "tcp"
+      to_port        = 80
+      prefix_list_id = aws_ec2_managed_prefix_list.tokyo_statement_pri_subnet_2_sg_account.id
+      description    = "Allow 80 outbound to Statement LB"
+    }
     https = {
       ip_protocol = "tcp"
       to_port     = 443
@@ -108,6 +110,9 @@ module "account_ssm_sg" {
 module "account_sg_account_lb" {
   source  = "terraform-aws-modules/security-group/aws"
   version = "6.0.0"
+  # depends_on = [
+  #   module.customer_ssm_sg
+  # ]
 
   name   = "${var.account_vpc_name}_account_lb_sg"
   vpc_id = module.account_vpc.vpc_id
@@ -362,36 +367,38 @@ module "account_asg" {
     var.account_vpc_tags
   )
 }
+#----------------------------------------------------------------------
+# Create Prefix list for Account to allow access from Statement Private Subnets
+#----------------------------------------------------------------------
+resource "aws_ec2_managed_prefix_list" "tokyo_statement_pri_subnet_2_sg_account" {
+  provider = aws.singapore
 
-# resource "aws_ec2_managed_prefix_list" "singapore_pri_subnet_2_tokyo" {
-#   provider = aws.japan
+  name           = var.account_prefix_list_name
+  address_family = "IPv4"
+  max_entries    = 5
 
-#   name           = var.account_prefix_list_name
-#   address_family = "IPv4"
-#   max_entries    = 5
+  entry {
+    cidr        = "172.16.68.0/24"
+    description = "Tokyo Statement private subnet 1"
+  }
 
-#   entry {
-#     cidr        = "10.10.4.0/24"
-#     description = "Singapore private subnet 1"
-#   }
+  entry {
+    cidr        = "172.16.69.0/24"
+    description = "Tokyo Statement private subnet 2"
+  }
 
-#   entry {
-#     cidr        = "10.10.5.0/24"
-#     description = "Singapore private subnet 2"
-#   }
+  entry {
+    cidr        = "172.16.70.0/24"
+    description = "Tokyo Statement private subnet 3"
+  }
 
-#   entry {
-#     cidr        = "10.10.6.0/24"
-#     description = "Singapore private subnet 3"
-#   }
-
-#   tags = merge(
-#     {
-#       "Name" = "${var.account_vpc_name}_prefix_list"
-#     },
-#     var.account_vpc_tags
-#   )
-# }
+  tags = merge(
+    {
+      "Name" = "${var.account_vpc_name}_prefix_list"
+    },
+    var.account_vpc_tags
+  )
+}
 
 
 

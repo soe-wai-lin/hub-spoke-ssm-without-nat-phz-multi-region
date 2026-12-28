@@ -44,6 +44,7 @@ WorkingDirectory=/opt/account
 Environment="LISTEN_ADDR=0.0.0.0:9000"
 Environment="MESSAGE=Welcome to account-profile-service"
 Environment="NAME=account-profile"
+Environment="UPSTREAM_URIS=http://statement.swhale.click"
 ExecStart=/opt/account/account-service
 Restart=always
 RestartSec=5
